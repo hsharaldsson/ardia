@@ -325,6 +325,100 @@ impl Tx<'_> {
         self.reorder_window(&r.window_id);
     }
 
+    pub(super) fn turn_profile_into_group(
+        &mut self,
+        profile: &ProfileId,
+        into: &ProfileId,
+    ) -> Result<(), ActionError> {
+        let source = self
+            .s
+            .profiles
+            .get(profile)
+            .cloned()
+            .ok_or_else(|| ActionError::NoProfile(profile.to_string()))?;
+        if profile == into || into.is_incognito() || !self.s.profiles.contains_key(into) {
+            return Err(ActionError::Invalid("no such profile"));
+        }
+        let windows: Vec<WindowId> = self
+            .s
+            .windows
+            .values()
+            .filter(|w| w.kind == WindowKind::Main)
+            .map(|w| w.id.clone())
+            .collect();
+        for window in windows {
+            let shown = self
+                .s
+                .windows
+                .get(&window)
+                .is_some_and(|w| w.profile_id == *profile);
+            if let Some(folder) = self.gather_into_folder(&window, &source) {
+                self.move_group_to_profile(&folder, into, !shown, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn gather_into_folder(&mut self, window: &WindowId, source: &Profile) -> Option<GroupId> {
+        let tabs: Vec<TabId> = self
+            .s
+            .windows
+            .get(window)?
+            .tab_ids
+            .iter()
+            .filter(|t| self.is_listed(t))
+            .filter(|t| {
+                self.s
+                    .tabs
+                    .get(*t)
+                    .is_some_and(|t| t.profile_id == source.id)
+            })
+            .cloned()
+            .collect();
+        if tabs.is_empty() {
+            return None;
+        }
+        for id in &tabs {
+            if let Some(t) = self.tab_mut(id)
+                && t.pin.is_some()
+            {
+                let home = t.pin_home().to_owned();
+                t.pin = None;
+                t.pinned_url = Some(home).filter(|h| !h.is_empty());
+            }
+        }
+        self.home_pinned_members(&tabs);
+        let id = self.ids.group();
+        let mut folder = TabGroup::new(
+            id.clone(),
+            window.clone(),
+            source.id.clone(),
+            tabs.clone(),
+            self.now,
+        );
+        folder.name = source.name.clone();
+        folder.icon = source.icon.clone();
+        folder.pinned = true;
+        let mut next = (*self.s.groups).clone();
+        for g in next.values_mut() {
+            if g.window_id == *window && g.profile_id == source.id {
+                let g = Arc::make_mut(g);
+                g.pinned = true;
+                if g.parent_id.is_none() {
+                    g.parent_id = Some(id.clone());
+                }
+            }
+        }
+        next.insert(id.clone(), Arc::new(folder));
+        self.set_groups(groups::nest_groups(&next));
+        push_unique(&mut self.out.changes.groups, &id);
+        if let Some(w) = self.window_mut(window) {
+            w.tab_ids = groups::place_block(&w.tab_ids, &tabs);
+        }
+        self.reorder_window(window);
+        Some(id)
+    }
+
     fn place_group(&mut self, group: &GroupId, place: &GroupPlace) -> Result<(), ActionError> {
         self.move_group(
             group,
